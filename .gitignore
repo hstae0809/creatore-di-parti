@@ -1,0 +1,50 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.Python
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+
+# PyInstaller / Build / Distribution artifacts
+build/
+dist/
+*.spec
+배포용_패키지/
+*.zip
+*.exe
+
+# Local user settings & runtime cache
+settings.json
+*.log
+
+# Presentation / Private portfolio drafts
+*.pptx
+*.docx
+
+# Secrets & Credentials (Security)
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*secret*
+*credentials*
+id_rsa*
+id_ed25519*
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
