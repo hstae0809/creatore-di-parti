@@ -1,0 +1,638 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from difflib import SequenceMatcher
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
+
+import pymupdf
+
+from core.instruments import ORCHESTRA_PARTS, PartSpec, normalize_text, score_match
+from core.scanner import STAGING_DIR_NAME, get_pdf_page_count
+
+
+SKIP_DIR_NAMES = {
+    "$recycle.bin",
+    "system volume information",
+    "windows",
+    "program files",
+    "program files (x86)",
+    "programdata",
+    "appdata",
+    "node_modules",
+    ".git",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "site-packages",
+    "perflogs",
+    "recovery",
+}
+
+SHEET_KEYWORDS = (
+    "악보",
+    "총보",
+    "파트보",
+    "관현악",
+    "교향곡",
+    "협주곡",
+    "서곡",
+    "소나타",
+    "모음곡",
+    "찬양",
+    "합창",
+    "오케스트라",
+    "score",
+    "partitura",
+    "partitur",
+    "symphony",
+    "sinfonie",
+    "concerto",
+    "konzert",
+    "overture",
+    "ouverture",
+    "sonata",
+    "suite",
+    "quartet",
+    "quintet",
+    "trio",
+    "etude",
+    "nocturne",
+    "waltz",
+    "prelude",
+    "fugue",
+    "cantata",
+    "requiem",
+    "orchestra",
+    "philharmonic",
+    "imslp",
+    "bwv",
+    "hob",
+)
+
+NOTATOR_SIGNATURES = (
+    "musescore",
+    "finale",
+    "sibelius",
+    "dorico",
+    "lilypond",
+    "noteworthy",
+    "guitar pro",
+    "capella",
+    "encore",
+    "notion",
+    "imslp",
+    "scorecloud",
+    "flat.io",
+)
+
+TEMPO_AND_MUSIC_TERMS = (
+    "allegro",
+    "andante",
+    "adagio",
+    "moderato",
+    "presto",
+    "largo",
+    "vivace",
+    "maestoso",
+    "allegretto",
+    "andantino",
+    "tacet",
+    "pizz",
+    "arco",
+    "cresc",
+    "ritard",
+    "fermata",
+    "da capo",
+    "dal segno",
+    "fine",
+    "dolce",
+    "espressivo",
+    "marcato",
+    "staccato",
+    "legato",
+)
+
+NON_SHEET_KEYWORDS = (
+    "이력서",
+    "계약서",
+    "영수증",
+    "세금계산서",
+    "명세서",
+    "보고서",
+    "강의자료",
+    "매뉴얼",
+    "안내문",
+    "신청서",
+    "견적서",
+    "invoice",
+    "receipt",
+    "resume",
+    "contract",
+    "manual",
+    "syllabus",
+)
+
+ALL_SORTED_ALIASES: Tuple[str, ...] = tuple(
+    sorted(
+        {
+            normalize_text(alias)
+            for part in ORCHESTRA_PARTS
+            for alias in part.aliases
+            if len(normalize_text(alias)) >= 3
+        },
+        key=len,
+        reverse=True,
+    )
+)
+
+
+@dataclass
+class SheetCandidate:
+    path: Path
+    page_count: int
+    score: int
+    confidence: str
+    reasons: List[str] = field(default_factory=list)
+    detected_part: str = ""
+    inferred_song: str = ""
+
+
+@dataclass
+class StagingItem:
+    path: Path
+    page_count: int
+    detected_part: str
+    inferred_song: str
+    suggested_folder: str
+    is_existing_folder: bool
+    match_reason: str
+
+
+def get_default_scan_dirs() -> List[Path]:
+    home = Path.home()
+    candidates = [home / "Downloads", home / "Desktop", home / "Documents"]
+    result: List[Path] = []
+    for p in candidates:
+        if p.exists() and p.is_dir():
+            result.append(p)
+    return result
+
+
+def get_staging_dir(library_dir: Path) -> Path:
+    return library_dir / STAGING_DIR_NAME
+
+
+def sanitize_folder_name(name: str) -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|]+', " ", name).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(". ")
+    return cleaned or "미분류_곡"
+
+
+def compute_sha256(file_path: Path) -> str:
+    h = hashlib.sha256()
+    with file_path.open("rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def detect_best_part(text: str) -> Optional[PartSpec]:
+    best_part: Optional[PartSpec] = None
+    best_score = 0
+    for part in ORCHESTRA_PARTS:
+        sc = score_match(text, part)
+        if sc > best_score:
+            best_score = sc
+            best_part = part
+    if best_part is not None and best_score >= 50:
+        return best_part
+    return None
+
+
+def _has_staff_lines(page: pymupdf.Page) -> bool:
+    try:
+        drawings = page.get_drawings()
+    except Exception:
+        return False
+    if not drawings:
+        return False
+    min_width = page.rect.width * 0.42
+    ys: List[float] = []
+    for d in drawings:
+        rect = d.get("rect")
+        if rect is None:
+            continue
+        w = rect.width
+        h = rect.height
+        if w >= min_width and h <= 2.5:
+            ys.append(round(rect.y0, 1))
+    if len(ys) < 15:
+        return False
+    ys.sort()
+    staff_groups = 0
+    run = 1
+    for i in range(1, len(ys)):
+        gap = ys[i] - ys[i - 1]
+        if 1.0 <= gap <= 12.0:
+            run += 1
+            if run == 5:
+                staff_groups += 1
+        elif gap > 12.0:
+            run = 1
+    return staff_groups >= 2
+
+
+def infer_song_title(pdf_path: Path) -> str:
+    stem = pdf_path.stem
+    norm = normalize_text(stem)
+    work = f" {norm} "
+    for alias in ALL_SORTED_ALIASES:
+        pattern = r"(?<!\w)" + re.escape(alias) + r"(?!\w)"
+        work = re.sub(pattern, " ", work)
+    work = re.sub(r"\b(part|parts|score|full|pdf|imslp\d*|no\s*\d+\s*part)\b", " ", work)
+    work = re.sub(r"\s+", " ", work).strip()
+
+    if len(work) < 2:
+        parent_name = pdf_path.parent.name
+        if parent_name and parent_name != STAGING_DIR_NAME:
+            return sanitize_folder_name(parent_name)
+        return sanitize_folder_name(stem)
+
+    pretty = re.sub(r"[_\-]+", " ", stem)
+    for alias in ALL_SORTED_ALIASES:
+        if len(alias) >= 4:
+            pretty = re.sub(r"(?i)(?<!\w)" + re.escape(alias) + r"(?!\w)", " ", pretty)
+    pretty = re.sub(r"[\(\[\{]\s*[\)\]\}]", " ", pretty)
+    pretty = re.sub(r"\s+", " ", pretty).strip(" -_.")
+    if len(pretty) < 2:
+        pretty = work
+    return sanitize_folder_name(pretty)
+
+
+def inspect_pdf_as_sheet(pdf_path: Path) -> Optional[SheetCandidate]:
+    stem_norm = normalize_text(pdf_path.stem)
+    parent_norm = normalize_text(pdf_path.parent.name)
+    combined_name = f"{parent_norm} {stem_norm}".strip()
+
+    score = 0
+    reasons: List[str] = []
+
+    matched_part = detect_best_part(pdf_path.stem)
+    if matched_part is not None:
+        score += 45
+        reasons.append(f"파일명 파트 인식({matched_part.name_ko})")
+
+    if any(kw in combined_name for kw in SHEET_KEYWORDS) or re.search(r"\b(op|kv)\s*\d+", combined_name):
+        score += 30
+        reasons.append("악보·클래식 키워드")
+
+    page_count = 0
+    has_notator = False
+    has_staff = False
+    header_part: Optional[PartSpec] = None
+    header_music_hits = 0
+    sample_text = ""
+
+    try:
+        with pymupdf.open(pdf_path) as doc:
+            page_count = len(doc)
+            if page_count == 0:
+                return None
+
+            meta = doc.metadata or {}
+            meta_blob = " ".join(
+                str(meta.get(k, "") or "") for k in ("creator", "producer", "title", "subject", "keywords")
+            ).lower()
+            for sig in NOTATOR_SIGNATURES:
+                if sig in meta_blob:
+                    has_notator = True
+                    score += 50
+                    reasons.append(f"악보 제작기({sig})")
+                    break
+
+            check_pages = min(2, page_count)
+            for idx in range(check_pages):
+                page = doc[idx]
+                if not has_staff and _has_staff_lines(page):
+                    has_staff = True
+                    score += 45
+                    reasons.append("오선 패턴 감지")
+
+                rect = page.rect
+                clip = pymupdf.Rect(rect.x0, rect.y0, rect.x1, rect.y0 + rect.height * 0.30)
+                txt = page.get_text("text", clip=clip).strip()
+                if txt:
+                    sample_text += " " + txt.lower()
+                    if header_part is None:
+                        for ln in txt.splitlines()[:6]:
+                            hp = detect_best_part(ln)
+                            if hp is not None:
+                                header_part = hp
+                                break
+                    for term in TEMPO_AND_MUSIC_TERMS:
+                        if re.search(r"\b" + re.escape(term) + r"\b", txt.lower()):
+                            header_music_hits += 1
+    except Exception:
+        return None
+
+    if header_part is not None:
+        score += 30
+        reasons.append(f"상단 파트 텍스트({header_part.name_ko})")
+        if matched_part is None:
+            matched_part = header_part
+
+    if header_music_hits >= 1:
+        score += min(25, header_music_hits * 12)
+        reasons.append("음악 용어 감지")
+
+    non_sheet_blob = f"{stem_norm} {sample_text[:300]}"
+    if not has_notator and not has_staff and any(kw in non_sheet_blob for kw in NON_SHEET_KEYWORDS):
+        score -= 40
+
+    if score < 45:
+        return None
+
+    final_score = min(100, score)
+    confidence = "높음" if final_score >= 70 else "보통"
+    return SheetCandidate(
+        path=pdf_path,
+        page_count=page_count,
+        score=final_score,
+        confidence=confidence,
+        reasons=reasons,
+        detected_part=matched_part.display_label if matched_part else "",
+        inferred_song=infer_song_title(pdf_path),
+    )
+
+
+def _is_subpath(child: Path, parent: Path) -> bool:
+    try:
+        child.resolve().relative_to(parent.resolve())
+        return True
+    except Exception:
+        return False
+
+
+def scan_pc_for_sheets(
+    search_dirs: Iterable[Path],
+    library_dir: Path,
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> List[SheetCandidate]:
+    pdf_paths: List[Path] = []
+    seen: set[Path] = set()
+    lib_resolved = library_dir.resolve()
+
+    for root in search_dirs:
+        if not root.exists() or not root.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(root):
+            if cancel_check and cancel_check():
+                return []
+            current = Path(dirpath)
+            if _is_subpath(current, lib_resolved):
+                dirnames[:] = []
+                continue
+            dirnames[:] = [
+                d for d in dirnames
+                if not d.startswith(".")
+                and d.lower() not in SKIP_DIR_NAMES
+                and d != STAGING_DIR_NAME
+            ]
+            for fn in filenames:
+                if fn.lower().endswith(".pdf"):
+                    p = current / fn
+                    try:
+                        rp = p.resolve()
+                    except Exception:
+                        rp = p
+                    if rp not in seen:
+                        seen.add(rp)
+                        pdf_paths.append(p)
+
+    total = len(pdf_paths)
+    results: List[SheetCandidate] = []
+    for idx, pdf_p in enumerate(pdf_paths, start=1):
+        if cancel_check and cancel_check():
+            break
+        if progress_cb:
+            progress_cb(idx, total, pdf_p.name)
+        cand = inspect_pdf_as_sheet(pdf_p)
+        if cand is not None:
+            results.append(cand)
+
+    results.sort(key=lambda c: (-c.score, c.path.name.lower()))
+    return results
+
+
+def _unique_target_path(target_dir: Path, filename: str) -> Path:
+    dest = target_dir / filename
+    if not dest.exists():
+        return dest
+    stem = Path(filename).stem
+    suffix = Path(filename).suffix
+    counter = 1
+    while True:
+        cand = target_dir / f"{stem}_{counter}{suffix}"
+        if not cand.exists():
+            return cand
+        counter += 1
+
+
+def _folder_hashes(folder: Path) -> Dict[str, Path]:
+    hashes: Dict[str, Path] = {}
+    if not folder.exists():
+        return hashes
+    for p in folder.glob("*.pdf"):
+        if p.is_file():
+            try:
+                hashes[compute_sha256(p)] = p
+            except Exception:
+                pass
+    return hashes
+
+
+def stage_candidates(
+    candidate_paths: Iterable[Path],
+    library_dir: Path,
+    move: bool = False,
+) -> Tuple[List[Path], List[str], List[str]]:
+    staging_dir = get_staging_dir(library_dir)
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    existing_hashes = _folder_hashes(staging_dir)
+
+    staged: List[Path] = []
+    skipped: List[str] = []
+    errors: List[str] = []
+
+    for src in candidate_paths:
+        try:
+            if not src.exists():
+                errors.append(f"{src.name}: 원본 파일을 찾을 수 없음")
+                continue
+            digest = compute_sha256(src)
+            if digest in existing_hashes:
+                skipped.append(f"{src.name}: 임시 폴더에 동일 파일 존재")
+                continue
+            dest = _unique_target_path(staging_dir, src.name)
+            if move:
+                shutil.move(str(src), str(dest))
+            else:
+                shutil.copy2(str(src), str(dest))
+            existing_hashes[digest] = dest
+            staged.append(dest)
+        except Exception as exc:
+            errors.append(f"{src.name}: {exc}")
+
+    return staged, skipped, errors
+
+
+def list_existing_song_folders(library_dir: Path) -> List[str]:
+    if not library_dir.exists() or not library_dir.is_dir():
+        return []
+    return sorted(
+        [
+            p.name
+            for p in library_dir.iterdir()
+            if p.is_dir() and not p.name.startswith(".") and p.name != STAGING_DIR_NAME
+        ],
+        key=lambda s: s.lower(),
+    )
+
+
+def _title_similarity(a: str, b: str) -> float:
+    na = normalize_text(a)
+    nb = normalize_text(b)
+    if not na or not nb:
+        return 0.0
+    if na == nb:
+        return 1.0
+    if len(na) >= 4 and len(nb) >= 4 and (na in nb or nb in na):
+        return 0.85
+    toks_a = set(na.split())
+    toks_b = set(nb.split())
+    jaccard = len(toks_a & toks_b) / max(1, len(toks_a | toks_b))
+    seq = SequenceMatcher(None, na, nb).ratio()
+    return max(seq, jaccard)
+
+
+def build_staging_plan(library_dir: Path) -> List[StagingItem]:
+    staging_dir = get_staging_dir(library_dir)
+    if not staging_dir.exists() or not staging_dir.is_dir():
+        return []
+
+    existing_folders = list_existing_song_folders(library_dir)
+    pdfs = sorted(
+        [p for p in staging_dir.glob("*.pdf") if p.is_file()],
+        key=lambda p: p.name.lower(),
+    )
+
+    items: List[StagingItem] = []
+    new_clusters: List[str] = []
+
+    for pdf_p in pdfs:
+        pc = get_pdf_page_count(pdf_p)
+        part = detect_best_part(pdf_p.stem)
+        inferred = infer_song_title(pdf_p)
+
+        best_folder = ""
+        best_sim = 0.0
+        for folder_name in existing_folders:
+            sim = _title_similarity(inferred, folder_name)
+            if sim > best_sim:
+                best_sim = sim
+                best_folder = folder_name
+
+        if best_folder and best_sim >= 0.58:
+            items.append(
+                StagingItem(
+                    path=pdf_p,
+                    page_count=pc,
+                    detected_part=part.display_label if part else "-",
+                    inferred_song=inferred,
+                    suggested_folder=best_folder,
+                    is_existing_folder=True,
+                    match_reason=f"기존 곡 매칭 ({int(best_sim * 100)}%)",
+                )
+            )
+            continue
+
+        matched_cluster = ""
+        cluster_sim = 0.0
+        for rep in new_clusters:
+            sim = _title_similarity(inferred, rep)
+            if sim > cluster_sim:
+                cluster_sim = sim
+                matched_cluster = rep
+
+        if matched_cluster and cluster_sim >= 0.65:
+            items.append(
+                StagingItem(
+                    path=pdf_p,
+                    page_count=pc,
+                    detected_part=part.display_label if part else "-",
+                    inferred_song=inferred,
+                    suggested_folder=matched_cluster,
+                    is_existing_folder=False,
+                    match_reason=f"신규 곡 그룹 묶음 ({int(cluster_sim * 100)}%)",
+                )
+            )
+        else:
+            new_clusters.append(inferred)
+            items.append(
+                StagingItem(
+                    path=pdf_p,
+                    page_count=pc,
+                    detected_part=part.display_label if part else "-",
+                    inferred_song=inferred,
+                    suggested_folder=inferred,
+                    is_existing_folder=False,
+                    match_reason="신규 곡 폴더 생성",
+                )
+            )
+
+    return items
+
+
+def commit_staging_plan(
+    library_dir: Path,
+    assignments: Iterable[Tuple[Path, str]],
+) -> Tuple[int, List[str], List[str]]:
+    moved_count = 0
+    skipped: List[str] = []
+    errors: List[str] = []
+    folder_hash_cache: Dict[Path, Dict[str, Path]] = {}
+
+    for src, folder_name in assignments:
+        try:
+            if not src.exists():
+                errors.append(f"{src.name}: 임시 폴더에 파일이 없음")
+                continue
+            safe_name = sanitize_folder_name(folder_name)
+            dest_dir = library_dir / safe_name
+            dest_dir.mkdir(parents=True, exist_ok=True)
+
+            if dest_dir not in folder_hash_cache:
+                folder_hash_cache[dest_dir] = _folder_hashes(dest_dir)
+
+            digest = compute_sha256(src)
+            if digest in folder_hash_cache[dest_dir]:
+                skipped.append(f"{src.name} → {safe_name}: 동일 파일이 이미 존재하여 건너뜀")
+                continue
+
+            dest = _unique_target_path(dest_dir, src.name)
+            shutil.move(str(src), str(dest))
+            folder_hash_cache[dest_dir][digest] = dest
+            moved_count += 1
+        except Exception as exc:
+            errors.append(f"{src.name}: {exc}")
+
+    return moved_count, skipped, errors

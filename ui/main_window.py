@@ -38,6 +38,7 @@ from PyQt6.QtWidgets import (
 from core.instruments import ORCHESTRA_PARTS, SECTIONS, PartSpec, create_custom_part
 from core.scanner import SongFolder, match_part_for_song, scan_library
 from core.themes import InstrumentTheme, build_stylesheet, get_theme
+from ui.collector_dialog import CollectorDialog
 from ui.preview_dialog import PreviewSaveDialog
 from ui.settings_dialog import SettingsDialog
 
@@ -162,6 +163,10 @@ class MainWindow(QMainWindow):
         choose_btn = QPushButton("폴더 선택")
         choose_btn.clicked.connect(self._choose_library_folder)
         f_lay.addWidget(choose_btn)
+
+        collect_btn = QPushButton("📥 PC 악보 수집 · 정리")
+        collect_btn.clicked.connect(self._open_collector)
+        f_lay.addWidget(collect_btn)
 
         refresh_btn = QPushButton("새로고침")
         refresh_btn.clicked.connect(self._refresh_library)
@@ -487,6 +492,21 @@ class MainWindow(QMainWindow):
         self.generate_btn.setEnabled(p_cnt > 0 and s_cnt > 0)
 
     # ── Settings & Generation ──────────────────────────────────────────
+    def _open_collector(self) -> None:
+        if not self.library_dir or not Path(self.library_dir).exists():
+            QMessageBox.information(
+                self, "안내", "먼저 1차로 사용할 악보 라이브러리 폴더를 선택해 주세요."
+            )
+            self._choose_library_folder()
+            if not self.library_dir or not Path(self.library_dir).exists():
+                return
+
+        dlg = CollectorDialog(Path(self.library_dir), parent=self)
+        dlg.setStyleSheet(self.styleSheet())
+        dlg.exec()
+        if dlg.library_changed:
+            self._scan_folder(Path(self.library_dir))
+
     def _open_settings(self) -> None:
         dlg = SettingsDialog(
             current_theme_id=self.current_theme_id,

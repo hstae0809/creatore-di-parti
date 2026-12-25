@@ -79,6 +79,9 @@ class PartMatchItem:
         return mapping.get(self.status, self.status)
 
 
+STAGING_DIR_NAME = "_임시수집"
+
+
 def get_pdf_page_count(pdf_path: Path) -> int:
     try:
         with pymupdf.open(pdf_path) as doc:
@@ -96,7 +99,10 @@ def scan_library(root_dir: Path) -> List[SongFolder]:
 
     # 1. Subfolders = Songs
     subfolders = sorted(
-        [p for p in root_dir.iterdir() if p.is_dir() and not p.name.startswith(".")],
+        [
+            p for p in root_dir.iterdir()
+            if p.is_dir() and not p.name.startswith(".") and p.name != STAGING_DIR_NAME
+        ],
         key=lambda p: p.name.lower(),
     )
     for folder in subfolders:
