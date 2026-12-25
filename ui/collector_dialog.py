@@ -9,6 +9,7 @@ from PyQt6.QtGui import QImage, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
+    QCheckBox,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -38,6 +39,7 @@ from core.collector import (
     commit_staging_plan,
     get_default_scan_dirs,
     get_staging_dir,
+    get_telegram_download_dir,
     list_existing_song_folders,
     scan_pc_for_sheets,
     stage_candidates,
@@ -49,10 +51,11 @@ class _ScanWorker(QThread):
     progress = pyqtSignal(int, int, str)
     finished_scan = pyqtSignal(list)
 
-    def __init__(self, search_dirs: List[Path], library_dir: Path) -> None:
+    def __init__(self, search_dirs: List[Path], library_dir: Path, include_all_pdfs: bool = False) -> None:
         super().__init__()
         self.search_dirs = search_dirs
         self.library_dir = library_dir
+        self.include_all_pdfs = include_all_pdfs
         self._cancelled = False
 
     def cancel(self) -> None:
@@ -64,6 +67,7 @@ class _ScanWorker(QThread):
             self.library_dir,
             progress_cb=lambda cur, tot, name: self.progress.emit(cur, tot, name),
             cancel_check=lambda: self._cancelled,
+            include_all_pdfs=self.include_all_pdfs,
         )
         self.finished_scan.emit(results)
 
@@ -154,6 +158,10 @@ class CollectorDialog(QDialog):
         rm_dir_btn = QPushButton("선택 제거")
         rm_dir_btn.clicked.connect(self._remove_scan_dir)
         dir_btns.addWidget(rm_dir_btn)
+
+        tg_btn = QPushButton("⚡ 텔레그램 폴더만 바로 스캔")
+        tg_btn.clicked.connect(self._scan_telegram_only)
+        dir_btns.addWidget(tg_btn)
         dir_btns.addStretch()
         dir_col.addLayout(dir_btns)
         t_lay.addLayout(dir_col, stretch=1)
@@ -168,6 +176,9 @@ class CollectorDialog(QDialog):
         mode_grp.addButton(self.radio_move)
         ctrl_col.addWidget(self.radio_copy)
         ctrl_col.addWidget(self.radio_move)
+
+        self.include_all_chk = QCheckBox("모든 PDF 표시 (자동 필터 해제)")
+        ctrl_col.addWidget(self.include_all_chk)
 
         scan_row = QHBoxLayout()
         self.scan_btn = QPushButton("🔍 악보 스캔 시작")
@@ -348,6 +359,23 @@ class CollectorDialog(QDialog):
                 dirs.append(Path(item.text()))
         return dirs
 
+    def _scan_telegram_only(self) -> None:
+        tg = get_telegram_download_dir()
+        if tg is None:
+            QMessageBox.information(
+                self,
+                "안내",
+                "기본 경로(Downloads\\Telegram Desktop)에서 텔레그램 폴더를 찾지 못했습니다.\n[+ 폴더 추가]로 직접 선택해 주세요.",
+            )
+            return
+        self._add_scan_dir_item(tg, checked=True)
+        tg_key = str(tg.resolve()).lower()
+        for i in range(self.dir_list.count()):
+            item = self.dir_list.item(i)
+            is_tg = str(Path(item.text()).resolve()).lower() == tg_key
+            item.setCheckState(Qt.CheckState.Checked if is_tg else Qt.CheckState.Unchecked)
+        self._start_scan()
+
     def _start_scan(self) -> None:
         dirs = self._checked_scan_dirs()
         if not dirs:
@@ -361,7 +389,11 @@ class CollectorDialog(QDialog):
         self.scan_progress.setRange(0, 0)
         self.scan_status.setText("PDF 목록 수집 중...")
 
-        self.worker = _ScanWorker(dirs, self.library_dir)
+        self.worker = _ScanWorker(
+            dirs,
+            self.library_dir,
+            include_all_pdfs=self.include_all_chk.isChecked(),
+        )
         self.worker.progress.connect(self._on_scan_progress)
         self.worker.finished_scan.connect(self._on_scan_finished)
         self.worker.start()

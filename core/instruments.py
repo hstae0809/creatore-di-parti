@@ -6,6 +6,7 @@ Supports English, Italian, German, French, Korean, and standard orchestral abbre
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -310,7 +311,7 @@ PARTS_BY_ID: Dict[str, PartSpec] = {p.id: p for p in ORCHESTRA_PARTS}
 
 def normalize_text(text: str) -> str:
     """Normalize filename or header text for robust part matching."""
-    t = text.lower()
+    t = unicodedata.normalize("NFC", text).lower()
     # Replace punctuation and separators with spaces
     t = re.sub(r"[_\-\.\(\)\[\]\{\},/:;&]+", " ", t)
     # Normalize unicode umlauts/accents commonly found in scores

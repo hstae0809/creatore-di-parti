@@ -38,6 +38,7 @@ from PyQt6.QtWidgets import (
 from core.instruments import ORCHESTRA_PARTS, SECTIONS, PartSpec, create_custom_part
 from core.scanner import SongFolder, match_part_for_song, scan_library
 from core.themes import InstrumentTheme, build_stylesheet, get_theme
+from ui.archive_dialog import ArchiveCsvDialog
 from ui.collector_dialog import CollectorDialog
 from ui.preview_dialog import PreviewSaveDialog
 from ui.settings_dialog import SettingsDialog
@@ -167,6 +168,10 @@ class MainWindow(QMainWindow):
         collect_btn = QPushButton("📥 PC 악보 수집 · 정리")
         collect_btn.clicked.connect(self._open_collector)
         f_lay.addWidget(collect_btn)
+
+        csv_btn = QPushButton("📊 보유 현황표(CSV)")
+        csv_btn.clicked.connect(self._open_archive_csv)
+        f_lay.addWidget(csv_btn)
 
         refresh_btn = QPushButton("새로고침")
         refresh_btn.clicked.connect(self._refresh_library)
@@ -506,6 +511,29 @@ class MainWindow(QMainWindow):
         dlg.exec()
         if dlg.library_changed:
             self._scan_folder(Path(self.library_dir))
+
+    def _open_archive_csv(self) -> None:
+        if not self.all_songs:
+            QMessageBox.information(
+                self, "안내", "먼저 악보 라이브러리 폴더를 선택해 곡 목록을 불러와 주세요."
+            )
+            return
+
+        preselected = list(self.program_songs)
+        if not preselected:
+            for item in self.avail_list.selectedItems():
+                song = item.data(Qt.ItemDataRole.UserRole)
+                if song is not None:
+                    preselected.append(song)
+
+        dlg = ArchiveCsvDialog(
+            all_songs=self.all_songs,
+            preselected_songs=preselected,
+            default_save_dir=self.last_save_dir or self.library_dir,
+            parent=self,
+        )
+        dlg.setStyleSheet(self.styleSheet())
+        dlg.exec()
 
     def _open_settings(self) -> None:
         dlg = SettingsDialog(

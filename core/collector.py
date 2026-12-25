@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
+import unicodedata
 
 import pymupdf
 
@@ -38,15 +39,26 @@ SHEET_KEYWORDS = (
     "총보",
     "파트보",
     "관현악",
+    "관악파트",
+    "현악파트",
     "교향곡",
     "협주곡",
     "서곡",
+    "행진곡",
     "소나타",
     "모음곡",
     "찬양",
+    "찬송가",
     "합창",
+    "콘티",
+    "보잉",
+    "오케",
     "오케스트라",
+    "엑섭",
+    "excerpt",
     "score",
+    "sheet music",
+    "parts",
     "partitura",
     "partitur",
     "symphony",
@@ -55,6 +67,7 @@ SHEET_KEYWORDS = (
     "konzert",
     "overture",
     "ouverture",
+    "march",
     "sonata",
     "suite",
     "quartet",
@@ -67,6 +80,8 @@ SHEET_KEYWORDS = (
     "fugue",
     "cantata",
     "requiem",
+    "canon",
+    "czardas",
     "orchestra",
     "philharmonic",
     "imslp",
@@ -129,12 +144,65 @@ NON_SHEET_KEYWORDS = (
     "안내문",
     "신청서",
     "견적서",
+    "배치도",
+    "예배배치",
+    "출결보고",
+    "플래너",
+    "교재",
+    "상담지",
+    "필사본",
+    "시험",
+    "숙제",
+    "운영평가서",
+    "공고문",
+    "채용 공고",
+    "직무기술서",
+    "가이드북",
+    "포트폴리오",
+    "기획안",
     "invoice",
     "receipt",
     "resume",
     "contract",
     "manual",
     "syllabus",
+)
+
+EXTRA_PART_TOKENS = (
+    "clarinet in bb",
+    "clarinet in a",
+    "clarinet in b",
+    "bass trombone",
+    "english horn",
+    "french horn",
+    "double bass",
+    "violoncello",
+    "clarinetto",
+    "violin i",
+    "violin ii",
+    "violin 1",
+    "violin 2",
+    "flute",
+    "oboe",
+    "bassoon",
+    "clarinet",
+    "trumpet",
+    "trombone",
+    "tuba",
+    "timpani",
+    "viola",
+    "cello",
+    "horn",
+    "piano",
+    "harp",
+    "percussion",
+    "cla 1 2 3",
+    "cla 1 2",
+    "cl 1",
+    "cl 2",
+    "cl1",
+    "cl2",
+    "cl3",
 )
 
 ALL_SORTED_ALIASES: Tuple[str, ...] = tuple(
@@ -144,7 +212,8 @@ ALL_SORTED_ALIASES: Tuple[str, ...] = tuple(
             for part in ORCHESTRA_PARTS
             for alias in part.aliases
             if len(normalize_text(alias)) >= 3
-        },
+        }
+        | {normalize_text(tok) for tok in EXTRA_PART_TOKENS},
         key=len,
         reverse=True,
     )
@@ -173,13 +242,28 @@ class StagingItem:
     match_reason: str
 
 
+def get_telegram_download_dir() -> Optional[Path]:
+    tg = Path.home() / "Downloads" / "Telegram Desktop"
+    if tg.exists() and tg.is_dir():
+        return tg
+    return None
+
+
 def get_default_scan_dirs() -> List[Path]:
     home = Path.home()
-    candidates = [home / "Downloads", home / "Desktop", home / "Documents"]
+    candidates: List[Path] = []
+    tg = get_telegram_download_dir()
+    if tg is not None:
+        candidates.append(tg)
+    candidates.extend([home / "Downloads", home / "Desktop", home / "Documents"])
     result: List[Path] = []
+    seen: set[str] = set()
     for p in candidates:
         if p.exists() and p.is_dir():
-            result.append(p)
+            key = str(p.resolve()).lower()
+            if key not in seen:
+                seen.add(key)
+                result.append(p)
     return result
 
 
@@ -188,7 +272,8 @@ def get_staging_dir(library_dir: Path) -> Path:
 
 
 def sanitize_folder_name(name: str) -> str:
-    cleaned = re.sub(r'[\\/:*?"<>|]+', " ", name).strip()
+    nfc = unicodedata.normalize("NFC", name)
+    cleaned = re.sub(r'[\\/:*?"<>|]+', " ", nfc).strip()
     cleaned = re.sub(r"\s+", " ", cleaned).strip(". ")
     return cleaned or "미분류_곡"
 
@@ -217,7 +302,7 @@ def detect_best_part(text: str) -> Optional[PartSpec]:
     return None
 
 
-def _has_staff_lines(page: pymupdf.Page) -> bool:
+def _has_vector_staff_lines(page: pymupdf.Page) -> bool:
     try:
         drawings = page.get_drawings()
     except Exception:
@@ -250,19 +335,82 @@ def _has_staff_lines(page: pymupdf.Page) -> bool:
     return staff_groups >= 2
 
 
+def _has_raster_staff_lines(page: pymupdf.Page) -> bool:
+    try:
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(0.5, 0.5), colorspace=pymupdf.csGRAY, alpha=False)
+    except Exception:
+        return False
+    w = pix.width
+    h = pix.height
+    if w < 100 or h < 100:
+        return False
+    samples = pix.samples
+    threshold_px = int(w * 0.36)
+    dark_rows: List[int] = []
+    for y in range(h):
+        row_start = y * w
+        row_slice = samples[row_start: row_start + w]
+        dark_cnt = sum(1 for b in row_slice if b < 170)
+        if dark_cnt >= threshold_px:
+            dark_rows.append(y)
+
+    if len(dark_rows) < 15:
+        return False
+
+    line_centers: List[float] = []
+    grp_start = dark_rows[0]
+    grp_end = dark_rows[0]
+    for y in dark_rows[1:]:
+        if y <= grp_end + 1:
+            grp_end = y
+        else:
+            if grp_end - grp_start <= 3:
+                line_centers.append((grp_start + grp_end) / 2.0)
+            grp_start = y
+            grp_end = y
+    if grp_end - grp_start <= 3:
+        line_centers.append((grp_start + grp_end) / 2.0)
+
+    if len(line_centers) < 10:
+        return False
+
+    staff_groups = 0
+    i = 0
+    n = len(line_centers)
+    while i + 4 < n:
+        g1 = line_centers[i + 1] - line_centers[i]
+        g2 = line_centers[i + 2] - line_centers[i + 1]
+        g3 = line_centers[i + 3] - line_centers[i + 2]
+        g4 = line_centers[i + 4] - line_centers[i + 3]
+        gaps = (g1, g2, g3, g4)
+        if all(2.0 <= g <= 12.0 for g in gaps) and (max(gaps) - min(gaps) <= 2.5):
+            staff_groups += 1
+            i += 5
+        else:
+            i += 1
+    return staff_groups >= 2
+
+
 def infer_song_title(pdf_path: Path) -> str:
-    stem = pdf_path.stem
+    stem = unicodedata.normalize("NFC", pdf_path.stem)
+
+    if " - " in stem:
+        left, right = stem.rsplit(" - ", 1)
+        if detect_best_part(right) is not None or any(tok in normalize_text(right) for tok in EXTRA_PART_TOKENS):
+            if len(left.strip()) >= 2:
+                return sanitize_folder_name(left)
+
     norm = normalize_text(stem)
     work = f" {norm} "
     for alias in ALL_SORTED_ALIASES:
         pattern = r"(?<!\w)" + re.escape(alias) + r"(?!\w)"
         work = re.sub(pattern, " ", work)
-    work = re.sub(r"\b(part|parts|score|full|pdf|imslp\d*|no\s*\d+\s*part)\b", " ", work)
+    work = re.sub(r"\b(part|parts|score|full|pdf|imslp\d*|pmlp\d*|solo|sheet|music|for|in|bb|and)\b", " ", work)
     work = re.sub(r"\s+", " ", work).strip()
 
     if len(work) < 2:
-        parent_name = pdf_path.parent.name
-        if parent_name and parent_name != STAGING_DIR_NAME:
+        parent_name = unicodedata.normalize("NFC", pdf_path.parent.name)
+        if parent_name and parent_name != STAGING_DIR_NAME and parent_name.lower() != "telegram desktop":
             return sanitize_folder_name(parent_name)
         return sanitize_folder_name(stem)
 
@@ -270,6 +418,7 @@ def infer_song_title(pdf_path: Path) -> str:
     for alias in ALL_SORTED_ALIASES:
         if len(alias) >= 4:
             pretty = re.sub(r"(?i)(?<!\w)" + re.escape(alias) + r"(?!\w)", " ", pretty)
+    pretty = re.sub(r"(?i)\b(parts?|cl\s*\d|cla\s*[\d,\s]+)\b", " ", pretty)
     pretty = re.sub(r"[\(\[\{]\s*[\)\]\}]", " ", pretty)
     pretty = re.sub(r"\s+", " ", pretty).strip(" -_.")
     if len(pretty) < 2:
@@ -277,7 +426,7 @@ def infer_song_title(pdf_path: Path) -> str:
     return sanitize_folder_name(pretty)
 
 
-def inspect_pdf_as_sheet(pdf_path: Path) -> Optional[SheetCandidate]:
+def inspect_pdf_as_sheet(pdf_path: Path, include_all_pdfs: bool = False) -> Optional[SheetCandidate]:
     stem_norm = normalize_text(pdf_path.stem)
     parent_norm = normalize_text(pdf_path.parent.name)
     combined_name = f"{parent_norm} {stem_norm}".strip()
@@ -288,11 +437,23 @@ def inspect_pdf_as_sheet(pdf_path: Path) -> Optional[SheetCandidate]:
     matched_part = detect_best_part(pdf_path.stem)
     if matched_part is not None:
         score += 45
-        reasons.append(f"파일명 파트 인식({matched_part.name_ko})")
+        reasons.append(f"파일명 파트({matched_part.name_ko})")
 
-    if any(kw in combined_name for kw in SHEET_KEYWORDS) or re.search(r"\b(op|kv)\s*\d+", combined_name):
-        score += 30
+    kw_hits = sum(1 for kw in SHEET_KEYWORDS if kw in combined_name)
+    if re.search(r"\b(op|kv)\s*\d+", combined_name):
+        kw_hits += 1
+    if kw_hits >= 2:
+        score += 50
+        reasons.append("악보·클래식 키워드(복수)")
+    elif kw_hits == 1:
+        score += 35
         reasons.append("악보·클래식 키워드")
+
+    if re.search(r"\b(cla|cl)\s*[1-3]\b", stem_norm):
+        score += 35
+        reasons.append("클라리넷 약어")
+
+    is_explicit_non_sheet = any(kw in stem_norm for kw in NON_SHEET_KEYWORDS)
 
     page_count = 0
     has_notator = False
@@ -321,16 +482,16 @@ def inspect_pdf_as_sheet(pdf_path: Path) -> Optional[SheetCandidate]:
             check_pages = min(2, page_count)
             for idx in range(check_pages):
                 page = doc[idx]
-                if not has_staff and _has_staff_lines(page):
+                if not has_staff and _has_vector_staff_lines(page):
                     has_staff = True
                     score += 45
-                    reasons.append("오선 패턴 감지")
+                    reasons.append("벡터 오선 감지")
 
                 rect = page.rect
                 clip = pymupdf.Rect(rect.x0, rect.y0, rect.x1, rect.y0 + rect.height * 0.30)
                 txt = page.get_text("text", clip=clip).strip()
                 if txt:
-                    sample_text += " " + txt.lower()
+                    sample_text += " " + unicodedata.normalize("NFC", txt).lower()
                     if header_part is None:
                         for ln in txt.splitlines()[:6]:
                             hp = detect_best_part(ln)
@@ -340,12 +501,20 @@ def inspect_pdf_as_sheet(pdf_path: Path) -> Optional[SheetCandidate]:
                     for term in TEMPO_AND_MUSIC_TERMS:
                         if re.search(r"\b" + re.escape(term) + r"\b", txt.lower()):
                             header_music_hits += 1
+
+            if not has_staff and not is_explicit_non_sheet and score < 70:
+                for idx in range(min(2, page_count)):
+                    if _has_raster_staff_lines(doc[idx]):
+                        has_staff = True
+                        score += 45
+                        reasons.append("스캔 오선 감지")
+                        break
     except Exception:
         return None
 
     if header_part is not None:
         score += 30
-        reasons.append(f"상단 파트 텍스트({header_part.name_ko})")
+        reasons.append(f"상단 파트({header_part.name_ko})")
         if matched_part is None:
             matched_part = header_part
 
@@ -354,11 +523,23 @@ def inspect_pdf_as_sheet(pdf_path: Path) -> Optional[SheetCandidate]:
         reasons.append("음악 용어 감지")
 
     non_sheet_blob = f"{stem_norm} {sample_text[:300]}"
-    if not has_notator and not has_staff and any(kw in non_sheet_blob for kw in NON_SHEET_KEYWORDS):
-        score -= 40
+    if is_explicit_non_sheet:
+        score -= 70
+    elif not has_notator and not has_staff and any(kw in non_sheet_blob for kw in NON_SHEET_KEYWORDS):
+        score -= 45
 
     if score < 45:
-        return None
+        if not include_all_pdfs:
+            return None
+        return SheetCandidate(
+            path=pdf_path,
+            page_count=page_count,
+            score=max(0, score),
+            confidence="직접확인",
+            reasons=reasons or ["전체 PDF 표시 모드"],
+            detected_part=matched_part.display_label if matched_part else "",
+            inferred_song=infer_song_title(pdf_path),
+        )
 
     final_score = min(100, score)
     confidence = "높음" if final_score >= 70 else "보통"
@@ -386,6 +567,7 @@ def scan_pc_for_sheets(
     library_dir: Path,
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
+    include_all_pdfs: bool = False,
 ) -> List[SheetCandidate]:
     pdf_paths: List[Path] = []
     seen: set[Path] = set()
@@ -425,7 +607,7 @@ def scan_pc_for_sheets(
             break
         if progress_cb:
             progress_cb(idx, total, pdf_p.name)
-        cand = inspect_pdf_as_sheet(pdf_p)
+        cand = inspect_pdf_as_sheet(pdf_p, include_all_pdfs=include_all_pdfs)
         if cand is not None:
             results.append(cand)
 
