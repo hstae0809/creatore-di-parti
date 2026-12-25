@@ -220,6 +220,9 @@ ALL_SORTED_ALIASES: Tuple[str, ...] = tuple(
 )
 
 
+UNCLASSIFIED_FOLDER_NAME = "_미분류"
+
+
 @dataclass
 class SheetCandidate:
     path: Path
@@ -240,6 +243,7 @@ class StagingItem:
     suggested_folder: str
     is_existing_folder: bool
     match_reason: str
+    needs_review: bool = False
 
 
 def get_telegram_download_dir() -> Optional[Path]:
@@ -275,7 +279,72 @@ def sanitize_folder_name(name: str) -> str:
     nfc = unicodedata.normalize("NFC", name)
     cleaned = re.sub(r'[\\/:*?"<>|]+', " ", nfc).strip()
     cleaned = re.sub(r"\s+", " ", cleaned).strip(". ")
-    return cleaned or "미분류_곡"
+    return cleaned or UNCLASSIFIED_FOLDER_NAME
+
+
+def normalize_filename_nfc(filename: str) -> str:
+    nfc = unicodedata.normalize("NFC", filename)
+    cleaned = re.sub(r'[\\/:*?"<>|]+', "_", nfc).strip()
+    return cleaned or "unnamed.pdf"
+
+
+def _is_meaningless_title(text: str) -> bool:
+    norm = normalize_text(text)
+    if not norm or len(norm) < 2:
+        return True
+    if re.fullmatch(r"[\d\s_\-\.]+", norm):
+        return True
+    if re.fullmatch(r"(notes?|img|scan|doc|document|file|copy|new|untitled|pdf)\s*[\d\s_\-]*", norm):
+        return True
+    if re.fullmatch(r"[0-9a-f]{8,}", norm.replace(" ", "")):
+        return True
+    if detect_best_part(norm) is not None:
+        rem = f" {norm} "
+        for alias in ALL_SORTED_ALIASES:
+            rem = re.sub(r"(?<!\w)" + re.escape(alias) + r"(?!\w)", " ", rem)
+        rem = re.sub(r"\b(in|bb|eb|f|c|a|no|part|parts|score|solo|1|2|3|4|i|ii|iii|iv)\b", " ", rem)
+        rem = re.sub(r"\s+", " ", rem).strip()
+        if len(rem) < 2:
+            return True
+    return False
+
+
+def _extract_pdf_title(pdf_path: Path) -> Optional[str]:
+    try:
+        with pymupdf.open(pdf_path) as doc:
+            if len(doc) == 0:
+                return None
+            page = doc[0]
+            top_limit = page.rect.height * 0.36
+            data = page.get_text("dict")
+            candidates: List[Tuple[float, float, str]] = []
+            for block in data.get("blocks", []):
+                if block.get("type") != 0:
+                    continue
+                for line in block.get("lines", []):
+                    bbox = line.get("bbox", (0, 0, 0, 0))
+                    if bbox[1] > top_limit:
+                        continue
+                    spans = line.get("spans", [])
+                    if not spans:
+                        continue
+                    text = "".join(str(sp.get("text", "")) for sp in spans).strip()
+                    text = unicodedata.normalize("NFC", text)
+                    if len(text) < 2 or len(text) > 70:
+                        continue
+                    if _is_meaningless_title(text):
+                        continue
+                    if re.search(r"(?i)^(arr\.|arranged|composed|words|music|copyright|©|page\s*\d+|p\.\s*\d+)", text):
+                        continue
+                    max_size = max(float(sp.get("size", 0.0)) for sp in spans)
+                    if max_size >= 11.0:
+                        candidates.append((max_size, -bbox[1], text))
+            if not candidates:
+                return None
+            candidates.sort(reverse=True)
+            return sanitize_folder_name(candidates[0][2])
+    except Exception:
+        return None
 
 
 def compute_sha256(file_path: Path) -> str:
@@ -397,7 +466,7 @@ def infer_song_title(pdf_path: Path) -> str:
     if " - " in stem:
         left, right = stem.rsplit(" - ", 1)
         if detect_best_part(right) is not None or any(tok in normalize_text(right) for tok in EXTRA_PART_TOKENS):
-            if len(left.strip()) >= 2:
+            if not _is_meaningless_title(left):
                 return sanitize_folder_name(left)
 
     norm = normalize_text(stem)
@@ -408,22 +477,28 @@ def infer_song_title(pdf_path: Path) -> str:
     work = re.sub(r"\b(part|parts|score|full|pdf|imslp\d*|pmlp\d*|solo|sheet|music|for|in|bb|and)\b", " ", work)
     work = re.sub(r"\s+", " ", work).strip()
 
-    if len(work) < 2:
-        parent_name = unicodedata.normalize("NFC", pdf_path.parent.name)
-        if parent_name and parent_name != STAGING_DIR_NAME and parent_name.lower() != "telegram desktop":
-            return sanitize_folder_name(parent_name)
-        return sanitize_folder_name(stem)
+    if not _is_meaningless_title(work):
+        pretty = re.sub(r"[_\-]+", " ", stem)
+        for alias in ALL_SORTED_ALIASES:
+            if len(alias) >= 4:
+                pretty = re.sub(r"(?i)(?<!\w)" + re.escape(alias) + r"(?!\w)", " ", pretty)
+        pretty = re.sub(r"(?i)\b(parts?|cl\s*\d|cla\s*[\d,\s]+|in\s+b[b♭]?)\b", " ", pretty)
+        pretty = re.sub(r"[\(\[\{]\s*[\)\]\}]", " ", pretty)
+        pretty = re.sub(r"\s+", " ", pretty).strip(" -_.")
+        if not _is_meaningless_title(pretty):
+            return sanitize_folder_name(pretty)
+        return sanitize_folder_name(work)
 
-    pretty = re.sub(r"[_\-]+", " ", stem)
-    for alias in ALL_SORTED_ALIASES:
-        if len(alias) >= 4:
-            pretty = re.sub(r"(?i)(?<!\w)" + re.escape(alias) + r"(?!\w)", " ", pretty)
-    pretty = re.sub(r"(?i)\b(parts?|cl\s*\d|cla\s*[\d,\s]+)\b", " ", pretty)
-    pretty = re.sub(r"[\(\[\{]\s*[\)\]\}]", " ", pretty)
-    pretty = re.sub(r"\s+", " ", pretty).strip(" -_.")
-    if len(pretty) < 2:
-        pretty = work
-    return sanitize_folder_name(pretty)
+    pdf_title = _extract_pdf_title(pdf_path)
+    if pdf_title:
+        return pdf_title
+
+    parent_name = unicodedata.normalize("NFC", pdf_path.parent.name)
+    skip_parents = {STAGING_DIR_NAME.lower(), "telegram desktop", "downloads", "desktop", "documents"}
+    if parent_name and parent_name.lower() not in skip_parents and not _is_meaningless_title(parent_name):
+        return sanitize_folder_name(parent_name)
+
+    return UNCLASSIFIED_FOLDER_NAME
 
 
 def inspect_pdf_as_sheet(pdf_path: Path, include_all_pdfs: bool = False) -> Optional[SheetCandidate]:
@@ -616,11 +691,12 @@ def scan_pc_for_sheets(
 
 
 def _unique_target_path(target_dir: Path, filename: str) -> Path:
-    dest = target_dir / filename
+    safe_filename = normalize_filename_nfc(filename)
+    dest = target_dir / safe_filename
     if not dest.exists():
         return dest
-    stem = Path(filename).stem
-    suffix = Path(filename).suffix
+    stem = Path(safe_filename).stem
+    suffix = Path(safe_filename).suffix
     counter = 1
     while True:
         cand = target_dir / f"{stem}_{counter}{suffix}"
@@ -680,14 +756,26 @@ def stage_candidates(
 def list_existing_song_folders(library_dir: Path) -> List[str]:
     if not library_dir.exists() or not library_dir.is_dir():
         return []
-    return sorted(
-        [
-            p.name
-            for p in library_dir.iterdir()
-            if p.is_dir() and not p.name.startswith(".") and p.name != STAGING_DIR_NAME
-        ],
-        key=lambda s: s.lower(),
-    )
+    seen: Dict[str, str] = {}
+    for p in library_dir.iterdir():
+        if p.is_dir() and not p.name.startswith(".") and p.name != STAGING_DIR_NAME:
+            nfc = unicodedata.normalize("NFC", p.name)
+            key = nfc.lower()
+            if key not in seen or p.name == nfc:
+                seen[key] = nfc
+    return sorted(seen.values(), key=lambda s: s.lower())
+
+
+def _resolve_existing_folder_path(library_dir: Path, target_nfc_name: str) -> Path:
+    target_key = unicodedata.normalize("NFC", target_nfc_name).lower()
+    if library_dir.exists() and library_dir.is_dir():
+        exact_nfc = library_dir / target_nfc_name
+        if exact_nfc.exists() and exact_nfc.is_dir():
+            return exact_nfc
+        for p in library_dir.iterdir():
+            if p.is_dir() and unicodedata.normalize("NFC", p.name).lower() == target_key:
+                return p
+    return library_dir / target_nfc_name
 
 
 def _title_similarity(a: str, b: str) -> float:
@@ -725,6 +813,21 @@ def build_staging_plan(library_dir: Path) -> List[StagingItem]:
         part = detect_best_part(pdf_p.stem)
         inferred = infer_song_title(pdf_p)
 
+        if inferred == UNCLASSIFIED_FOLDER_NAME:
+            items.append(
+                StagingItem(
+                    path=pdf_p,
+                    page_count=pc,
+                    detected_part=part.display_label if part else "-",
+                    inferred_song=inferred,
+                    suggested_folder=UNCLASSIFIED_FOLDER_NAME,
+                    is_existing_folder=False,
+                    match_reason="곡명 미인식 (직접 지정 필요)",
+                    needs_review=True,
+                )
+            )
+            continue
+
         best_folder = ""
         best_sim = 0.0
         for folder_name in existing_folders:
@@ -743,6 +846,7 @@ def build_staging_plan(library_dir: Path) -> List[StagingItem]:
                     suggested_folder=best_folder,
                     is_existing_folder=True,
                     match_reason=f"기존 곡 매칭 ({int(best_sim * 100)}%)",
+                    needs_review=False,
                 )
             )
             continue
@@ -765,6 +869,7 @@ def build_staging_plan(library_dir: Path) -> List[StagingItem]:
                     suggested_folder=matched_cluster,
                     is_existing_folder=False,
                     match_reason=f"신규 곡 그룹 묶음 ({int(cluster_sim * 100)}%)",
+                    needs_review=False,
                 )
             )
         else:
@@ -778,6 +883,7 @@ def build_staging_plan(library_dir: Path) -> List[StagingItem]:
                     suggested_folder=inferred,
                     is_existing_folder=False,
                     match_reason="신규 곡 폴더 생성",
+                    needs_review=False,
                 )
             )
 
@@ -799,7 +905,7 @@ def commit_staging_plan(
                 errors.append(f"{src.name}: 임시 폴더에 파일이 없음")
                 continue
             safe_name = sanitize_folder_name(folder_name)
-            dest_dir = library_dir / safe_name
+            dest_dir = _resolve_existing_folder_path(library_dir, safe_name)
             dest_dir.mkdir(parents=True, exist_ok=True)
 
             if dest_dir not in folder_hash_cache:

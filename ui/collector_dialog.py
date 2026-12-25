@@ -272,6 +272,18 @@ class CollectorDialog(QDialog):
         bar.addWidget(del_btn)
         lay.addLayout(bar)
 
+        batch_row = QHBoxLayout()
+        batch_row.addWidget(QLabel("체크한 파일 곡 폴더명 일괄 지정:"))
+        self.batch_folder_combo = QComboBox()
+        self.batch_folder_combo.setEditable(True)
+        self.batch_folder_combo.setMinimumWidth(260)
+        batch_row.addWidget(self.batch_folder_combo, stretch=1)
+
+        apply_batch_btn = QPushButton("일괄 적용")
+        apply_batch_btn.clicked.connect(self._apply_batch_folder_name)
+        batch_row.addWidget(apply_batch_btn)
+        lay.addLayout(batch_row)
+
         splitter = QSplitter(Qt.Orientation.Horizontal)
 
         self.stage_table = QTableWidget(0, 6)
@@ -492,15 +504,22 @@ class CollectorDialog(QDialog):
             key=lambda s: s.lower(),
         )
 
+        self.batch_folder_combo.clear()
+        self.batch_folder_combo.addItems(all_suggestions)
+        self.batch_folder_combo.setCurrentText("")
+
+        unclassified_cnt = sum(1 for it in self.staging_items if it.needs_review)
         self.staging_summary.setText(
-            f"{STAGING_DIR_NAME} 대기 파일: {len(self.staging_items)}개   |   기존 라이브러리 곡 폴더: {len(existing_folders)}개"
+            f"{STAGING_DIR_NAME} 대기 파일: {len(self.staging_items)}개 (확인 필요: {unclassified_cnt}개)   |   기존 라이브러리 곡 폴더: {len(existing_folders)}개"
         )
         self.stage_table.setRowCount(len(self.staging_items))
 
         for row, item in enumerate(self.staging_items):
             chk = QTableWidgetItem()
             chk.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
-            chk.setCheckState(Qt.CheckState.Checked)
+            chk.setCheckState(
+                Qt.CheckState.Unchecked if item.needs_review else Qt.CheckState.Checked
+            )
             self.stage_table.setItem(row, 0, chk)
             self.stage_table.setItem(row, 1, QTableWidgetItem(item.path.name))
             self.stage_table.setItem(row, 2, QTableWidgetItem(f"{item.page_count}쪽"))
@@ -520,6 +539,22 @@ class CollectorDialog(QDialog):
                 self.stage_preview.preview_label.setPixmap(pix)
             else:
                 self.stage_preview.preview_label.setText("미리보기를 불러올 수 없습니다.")
+
+    def _apply_batch_folder_name(self) -> None:
+        target = self.batch_folder_combo.currentText().strip()
+        if not target:
+            QMessageBox.information(self, "안내", "적용할 곡 폴더명을 입력하거나 선택해 주세요.")
+            return
+        applied = 0
+        for row in range(len(self.staging_items)):
+            item = self.stage_table.item(row, 0)
+            if item is not None and item.checkState() == Qt.CheckState.Checked:
+                combo = self.stage_table.cellWidget(row, 5)
+                if isinstance(combo, QComboBox):
+                    combo.setCurrentText(target)
+                    applied += 1
+        if applied == 0:
+            QMessageBox.information(self, "안내", "먼저 곡 폴더명을 바꿀 파일들을 체크해 주세요.")
 
     def _check_staging(self, checked: bool) -> None:
         state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
